@@ -153,7 +153,8 @@
       systolic: "8480-6",
       diastolic: "8462-4",
       hdl: "2085-9",
-      ldl: "13457-7"
+      ldl: "13457-7",
+      ldlDirect: "18262-6"  // LDL measured directly; many sandbox patients use this code instead of 13457-7
     };
 
     var params = new URLSearchParams(location.search);
@@ -313,6 +314,8 @@
     // Searches for this patient's observations and draws the four rows.
     // Requests: GET Observation?patient={id}&code=... using the patient id
     // from the signed-in client (client.patient.id), never a typed-in id.
+    // If that returns nothing, one more read of Observation?patient={id} with
+    // no code filter (see searchWithoutCodes).
     // Reads: see renderResults.
     // Student sees: "Loading…", then the rows, or the empty state, or a
     // plain-language error. The identity section is not affected.
@@ -326,6 +329,14 @@
       // pageLimit 3 follows up to three result pages; flat gives plain resources.
       client.request(buildObservationQuery(patientId), { pageLimit: 3, flat: true })
         .then(toObservationList)
+        // If the code search finds nothing (or the server rejects it), ask for all
+        // of this patient's observations and pick out the ones we want ourselves.
+        .then(function (list) {
+          return list.length ? list : searchWithoutCodes(client, patientId);
+        }, function (error) {
+          console.warn("Code search failed, trying without a code filter:", error);
+          return searchWithoutCodes(client, patientId);
+        })
         .then(renderResults)
         .catch(function (error) {
           console.error("Observation search failed:", error);
@@ -340,12 +351,36 @@
     // (commas mean "any of these"). Reads: nothing.
     // Student sees: nothing directly; this is the address that is requested.
     function buildObservationQuery(patientId) {
-      var codes = [CODE.height, CODE.bpPanel, CODE.systolic, CODE.diastolic, CODE.hdl, CODE.ldl]
+      var codes = wantedCodes()
         .map(function (code) { return encodeURIComponent(LOINC + "|" + code); })
         .join(",");
       return "Observation?patient=" + encodeURIComponent(patientId)
         + "&code=" + codes
         + "&_sort=-date&_count=100";
+    }
+
+    // Lists every LOINC code the page cares about.
+    // Requests: nothing. Reads: the CODE table at the top of the script.
+    // Student sees: nothing directly; used to build the search and to filter.
+    function wantedCodes() {
+      return [CODE.height, CODE.bpPanel, CODE.systolic, CODE.diastolic, CODE.hdl, CODE.ldl, CODE.ldlDirect];
+    }
+
+    // Backup search. Reads all of this patient's observations without a code
+    // filter, then keeps only the ones with a code we show. This still reads
+    // only Observation, only for the signed-in patient.
+    // Requests: GET Observation?patient={id}&_count=100 (up to five pages).
+    // Reads: Observation.code.coding on each result.
+    // Student sees: the same rows as the main search. If there is still
+    // nothing, the "no matching observations" message.
+    function searchWithoutCodes(client, patientId) {
+      return client.request("Observation?patient=" + encodeURIComponent(patientId) + "&_count=100", { pageLimit: 5, flat: true })
+        .then(toObservationList)
+        .then(function (list) {
+          return list.filter(function (obs) {
+            return wantedCodes().some(function (code) { return hasCode(obs.code, code); });
+          });
+        });
     }
 
     // Turns whatever the client returns into a plain list of Observations.
@@ -383,7 +418,7 @@
         { label: "Height", result: findSimpleResult(observations, CODE.height) },
         { label: "Blood pressure", result: findBloodPressure(observations) },
         { label: "HDL", result: findSimpleResult(observations, CODE.hdl) },
-        { label: "LDL", result: findSimpleResult(observations, CODE.ldl) }
+        { label: "LDL", result: findSimpleResult(observations, [CODE.ldl, CODE.ldlDirect]) }
       ];
       var list = document.getElementById("results");
       list.textContent = "";
@@ -422,14 +457,16 @@
       return row;
     }
 
-    // Finds the latest single-value result for one LOINC code (height, HDL, LDL).
+    // Finds the latest single-value result for one LOINC code, or for a list of
+    // codes that mean the same thing (LDL can be recorded under two codes).
     // Requests: nothing. Reads: Observation.code.coding, Observation.valueQuantity
     // (value, unit) and the date. Among results that have a number, picks the
     // newest. A newer result with no number does not hide an older one that has one.
     // Student sees: "167.6 cm" with its date, or null (shown as "Not recorded").
-    function findSimpleResult(observations, code) {
+    function findSimpleResult(observations, codes) {
+      var accepted = [].concat(codes);
       var matches = newestFirst(observations.filter(function (obs) {
-        return hasCode(obs.code, code) && readQuantity(obs.valueQuantity);
+        return accepted.some(function (code) { return hasCode(obs.code, code); }) && readQuantity(obs.valueQuantity);
       }));
       if (!matches.length) return null;
       return { text: quantityText(readQuantity(matches[0].valueQuantity)), date: observationDate(matches[0]) };
